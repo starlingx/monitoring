@@ -344,6 +344,22 @@ CLOCKCLASS_LOCKED_FORWARDABLE = frozenset(
 # deliberately NOT in this set: it is an in-spec class the local holdover
 # ladder owns, not an extended out-of-spec class the relay opts into.
 CLOCKCLASS_EXTENDED_FORWARDABLE = frozenset(('140', '150', '160', '165'))
+# A parent in free-run (G.8275.1 Table 2: "T-GM or T-BC in free-run mode") is
+# relayed as well: the T-BC reflects its parent downstream, so a fronthaul
+# locked to a free-running backhaul GM must not keep advertising a locked
+# class. 248 is a base T-BC class, not part of the extended option above, so it
+# follows the passthrough toggle only. 255 (slave-only) is never relayed.
+CLOCKCLASS_FREERUN_FORWARDABLE = frozenset(('248',))
+# A 248 parent must be seen on this many consecutive polls before it is relayed.
+# A GM that is restarting briefly advertises 248; relaying that blip would drop
+# the downstream clocks into holdover. The advertised class is held meanwhile.
+FREERUN_RELAY_CONFIRM_POLLS = 2
+
+# Last good TIME_PROPERTIES_DATA_SET read from the backhaul receiver while the
+# relay was active. A failed query for one poll reuses it instead of relaying
+# the defaults (timeSource 0xa0, currentUtcOffsetValid 0). Dropped whenever the
+# relay stops, so it can never outlive the backhaul lock it came from.
+_bh_time_properties_cache = {}
 # G.8275.1 Table 2 traceability flags, keyed by the forwarded clockClass. Per
 # Table 2 NOTE 3 a T-BC reflects the selected parent's traceability flags
 # downstream; the flags are a deterministic function of the advertised class.
@@ -360,6 +376,9 @@ CLOCKCLASS_EXTENDED_TRACEABILITY = {
     '150': {'timeTraceable': False, 'frequencyTraceable': False},
     '160': {'timeTraceable': False, 'frequencyTraceable': False},
     '165': {'timeTraceable': False, 'frequencyTraceable': False},
+    # Free-run parent (Table 2): time-NON-traceable, and with no frequency
+    # source to assert (Note 2) frequencyTraceable is FALSE.
+    '248': {'timeTraceable': False, 'frequencyTraceable': False},
 }
 # dpll-mgr gearshift value that proves a ts2phc instance holds DRIVE custody.
 GEARSHIFT_DRIVE = 'DRIVE'
@@ -525,6 +544,13 @@ class PTP_ctrl_object:
         # poll at the top of the dispatch block; consumed by
         # handle_ptp4l_g8275_fields() to compose the two GM-dataset writers.
         self.ptp4l_relayed_triple = None
+        # (clockClass, timeTraceable, frequencyTraceable, currentUtcOffsetValid)
+        # last written while relaying the backhaul GM, or None. Lets a flag
+        # change at an unchanged clockClass reach the fronthaul.
+        self.ptp4l_relayed_flags = None
+        # Consecutive polls on which the backhaul parent was in free-run (248);
+        # gates the relay of 248 (see FREERUN_RELAY_CONFIRM_POLLS).
+        self.ptp4l_freerun_parent_polls = 0
         self.ptp4l_utc_offset_nanoseconds = 37 * NANOSECONDS_IN_A_SECOND
         self.ptp4l_announce_settings = {}
 
@@ -2502,7 +2528,13 @@ def handle_ptp4l_g8275_fields(instance):
             relayed_triple['clockAccuracy']
         ctrl.ptp4l_announce_settings['offsetScaledLogVariance'] = \
             relayed_triple['offsetScaledLogVariance']
-        ctrl.ptp4l_announce_settings['timeSource'] = ctrl.ptp4l_time_source
+        # Relay the backhaul's timeSource (what the receiver actually got), not
+        # the node-local ptp4l_time_source. A backhaul-sourced leader holding
+        # over on the backhaul must not advertise 0x20/GPS as its time
+        # source. Fall back to the local value only if the relay dict lacks
+        # the field (older collectd state).
+        ctrl.ptp4l_announce_settings['timeSource'] = \
+            relayed_triple.get('timeSource', ctrl.ptp4l_time_source)
     elif ctrl.ptp4l_prc_state in [CLOCK_STATE_LOCKED,
                                   CLOCK_STATE_LOCKED_HO_ACQ]:
         # PRC is locked
@@ -3931,12 +3963,23 @@ def _backhaul_forwardable_clock_class():
       - the backhaul leader's port is SLAVE/UNCALIBRATED (gmPresent), and
       - the received clockClass is either locked/traceable (6..127) OR, when
         the operator extended-relay toggle is enabled, an out-of-spec class the
-        T-BC may optionally relay (140/150/160/165). 248/255 are never relayed.
+        T-BC may optionally relay (140/150/160/165), OR a free-running parent
+        (248, which check_clock_class() only advertises after it has been seen
+        on FREERUN_RELAY_CONFIRM_POLLS consecutive polls). 255 is never
+        relayed.
 
     Queries the backhaul PTP4L instance (_dpll_mgr_backhaul_instance, the one
     flagged is_managed_by_dpll_mgr, e.g. 'ptp01bh'), NOT the dpll-mgr/clock
     instance which has no ptp4l UDS.
     """
+    forwarded = _backhaul_forwardable_dataset()
+    if forwarded is None:
+        _bh_time_properties_cache.clear()
+    return forwarded
+
+
+def _backhaul_forwardable_dataset():
+    """Build the forwardable backhaul dataset, or None (see caller)."""
     if not _dpll_mgr_backhaul_instance:
         return None
 
@@ -3947,7 +3990,8 @@ def _backhaul_forwardable_clock_class():
         return None
     gm_clock_class = str(gm_clock_class)
 
-    forwardable = gm_clock_class in CLOCKCLASS_LOCKED_FORWARDABLE
+    forwardable = (gm_clock_class in CLOCKCLASS_LOCKED_FORWARDABLE
+                   or gm_clock_class in CLOCKCLASS_FREERUN_FORWARDABLE)
     if (not forwardable
             and gm_clock_class in CLOCKCLASS_EXTENDED_FORWARDABLE
             and _clockclass_extended_relay_enabled()):
@@ -3964,19 +4008,57 @@ def _backhaul_forwardable_clock_class():
     if not port_healthy:
         return None
 
-    # Forward the FULL dataset triple from the same PARENT_DATA_SET so the
-    # advertised fronthaul GM dataset is self-consistent. Fall back to the
-    # G.8275.1 PRTC defaults only when a field is absent (older ptp4l), never
-    # to the local freerun bucket.
+    # Forward the FULL dataset from the same backhaul instance so the
+    # advertised fronthaul GM dataset is self-consistent with what the backhaul
+    # receiver actually got. Fall back to the G.8275.1 PRTC defaults only when a
+    # field is absent (older ptp4l), never to the local freerun bucket.
     fwd_accuracy = str(parent_data_set.get(
         'gm.ClockAccuracy', G8275_CLOCK_ACCURACY_PRTC))
     fwd_oslv = str(parent_data_set.get(
         'gm.OffsetScaledLogVariance', G8275_OFFSET_SCALED_LOG_VARIANCE_PRTC))
-    return {
+    # timeSource and currentUtcOffsetValid are NOT in PARENT_DATA_SET; read the
+    # backhaul receiver's TIME_PROPERTIES_DATA_SET so the relayed timeSource
+    # reflects the real upstream source (not the local GPS default) and the
+    # UTC-offset-valid flag mirrors the backhaul instead of being forced true.
+    bh_time_properties = query_pmc(
+        _dpll_mgr_backhaul_instance, 'TIME_PROPERTIES_DATA_SET',
+        query_action='GET')
+    forwarded = {
         'clockClass': gm_clock_class,
         'clockAccuracy': fwd_accuracy,
         'offsetScaledLogVariance': fwd_oslv,
     }
+    if bh_time_properties:
+        _bh_time_properties_cache.clear()
+        _bh_time_properties_cache.update(bh_time_properties)
+        # Query worked: a field missing from the reply (older ptp4l) falls back
+        # to the G.8275.1 defaults.
+        forwarded['timeSource'] = str(bh_time_properties.get(
+            'timeSource', G8275_TIME_SOURCE_DEFAULT))
+        forwarded['currentUtcOffsetValid'] = int(bh_time_properties.get(
+            'currentUtcOffsetValid', 0))
+    else:
+        # The PARENT_DATA_SET read worked but this one did not. Reuse the last
+        # good read rather than relaying the defaults for a poll; with none
+        # yet, leave the fields out so the callers keep their own values.
+        bh_time_properties = dict(_bh_time_properties_cache)
+        collectd.warning(
+            "%s TIME_PROPERTIES_DATA_SET query failed on %s: %s"
+            % (PLUGIN, _dpll_mgr_backhaul_instance,
+               "reusing last good values" if bh_time_properties
+               else "no previous values, not relaying them"))
+        for key, cast in (('timeSource', str), ('currentUtcOffsetValid', int)):
+            if key in bh_time_properties:
+                forwarded[key] = cast(bh_time_properties[key])
+    # timeTraceable and frequencyTraceable are relayed from the parent as well
+    # (G.8275.1 clause 6.4 NOTE 3 / Table V.3 locked mode): a T-BC passes the
+    # parent's traceability downstream regardless of its own physical-layer
+    # traceability. Absent on older ptp4l -> the caller keeps the Table 2
+    # per-class default.
+    for key in ('timeTraceable', 'frequencyTraceable'):
+        if key in bh_time_properties:
+            forwarded[key] = int(bh_time_properties[key])
+    return forwarded
 
 
 def _ts2phc_is_dpll_mgr_channel(base_port):
@@ -4095,7 +4177,52 @@ def _leader_custody_confirmed(base_port):
     return gear == GEARSHIFT_DRIVE
 
 
-def _cc6_passthrough_class(ctrl, base_port, local_gnss_locked=False):
+def _local_prtc_is_active_reference():
+    """Return whether dpll-mgr says the local PRTC (GNSS) is the active source.
+
+    On a dpll-mgr host the DPLL lock state and a running ts2phc do not tell
+    which reference the DPLL is locked to. With PTP as the primary source the
+    DPLL is LOCKED to SDP0 (the backhaul) while the GNSS ts2phc keeps running
+    PARKed, so the old "ts2phc running + DPLL locked" test wrongly reads the
+    leader as locally GNSS-locked, which blocks the backhaul relay.
+
+    dpll-mgr gearshift says which source disciplines the PHCs: ptp_bh=DRIVE
+    means the backhaul is the active reference. status.json is only rewritten
+    on a master/lock/gear change, so its age is not a freshness signal; the
+    gearshift it holds is current until the next change.
+
+    Returns False when ptp_bh is DRIVE, True when a gearshift is published and
+    ptp_bh is not DRIVE, and None when this is not a dpll-mgr host or there is
+    no usable status (caller keeps its legacy decision).
+    """
+    if not _dpll_mgr_instance_name:
+        return None
+    status = _dpll_mgr_status.read()
+    if not status:
+        return None
+    gearshift = status.get('gearshift')
+    if not isinstance(gearshift, dict) or 'ptp_bh' not in gearshift:
+        return None
+    return gearshift.get('ptp_bh') != GEARSHIFT_DRIVE
+
+
+def _local_gnss_locked(is_ts2phc_running, state):
+    """Return True if this leader is locally GNSS/PRTC-locked.
+
+    Legacy test: ts2phc running and DPLL LOCKED/LOCKED_HO_ACQ. On a dpll-mgr
+    host it is additionally False while the backhaul is the active reference
+    (see _local_prtc_is_active_reference).
+    """
+    legacy = bool(
+        is_ts2phc_running
+        and state in [CLOCK_STATE_LOCKED, CLOCK_STATE_LOCKED_HO_ACQ])
+    if not legacy:
+        return False
+    return _local_prtc_is_active_reference() is not False
+
+
+def _cc6_passthrough_class(ctrl, base_port, local_gnss_locked=False,
+                           instance=None):
     """Return the forwarded backhaul GM dataset triple for this leader, or None.
 
     Applies the full per-leader passthrough decision:
@@ -4116,7 +4243,8 @@ def _cc6_passthrough_class(ctrl, base_port, local_gnss_locked=False):
     without re-instrumenting the plugin. Debug level keeps steady-state logs
     quiet.
     """
-    instance = ctrl.instance_name if hasattr(ctrl, 'instance_name') else '?'
+    if instance is None:
+        instance = getattr(ctrl, 'instance_name', '?')
     if not _cc6_passthrough_enabled():
         collectd.debug("%s %s cc6 passthrough declined: operator toggle disabled"
                        % (PLUGIN, instance))
@@ -4143,7 +4271,8 @@ def _cc6_passthrough_class(ctrl, base_port, local_gnss_locked=False):
     return forwardable
 
 
-def _backhaul_holdover_clock_class(ctrl, base_port, ho_timer_interface):
+def _backhaul_holdover_clock_class(ctrl, base_port, ho_timer_interface,
+                                   instance=None):
     """Return the local T-BC holdover clockClass on genuine backhaul loss, or None.
 
     This is the fail-over companion to _cc6_passthrough_class(). The passthrough
@@ -4203,7 +4332,8 @@ def _backhaul_holdover_clock_class(ctrl, base_port, ho_timer_interface):
         # fall through to the caller's existing free-run decision (248).
         return None
 
-    instance = ctrl.instance_name if hasattr(ctrl, 'instance_name') else '?'
+    if instance is None:
+        instance = getattr(ctrl, 'instance_name', '?')
 
     # Pre-loss parent class (last advertised while relaying). If it was already
     # out-of-spec, G.8275.1 App. VII requires going straight to 165.
@@ -4448,15 +4578,32 @@ def check_clock_class(instance):
     # NOTE 3). Gated per-leader (toggle + not-locally-GNSS-locked + backhaul-
     # really-locked + DRIVE custody); fail-safe returns None and leaves the
     # local decision untouched.
-    local_gnss_locked = bool(
-        is_ts2phc_running
-        and state in [CLOCK_STATE_LOCKED, CLOCK_STATE_LOCKED_HO_ACQ])
+    local_gnss_locked = _local_gnss_locked(is_ts2phc_running, state)
     forwarded = _cc6_passthrough_class(ctrl, base_port,
-                                       local_gnss_locked=local_gnss_locked)
+                                       local_gnss_locked=local_gnss_locked,
+                                       instance=instance)
     # Record what (if anything) we are relaying THIS poll so the subsequent
     # handle_ptp4l_g8275_fields() writer composes with this decision instead of
     # clobbering the relayed accuracy/OSLV from its local prc_state bucket
     # (two-writer / malformed-pair fix). Reset every poll.
+    # A free-running (248) parent is only relayed once it has been seen on
+    # FREERUN_RELAY_CONFIRM_POLLS consecutive polls; until then keep advertising
+    # what is advertised (a restarting GM briefly sends 248).
+    freerun_pending = False
+    if (forwarded is not None
+            and forwarded['clockClass'] in CLOCKCLASS_FREERUN_FORWARDABLE):
+        ctrl.ptp4l_freerun_parent_polls += 1
+        if ctrl.ptp4l_freerun_parent_polls < FREERUN_RELAY_CONFIRM_POLLS:
+            collectd.info(
+                "%s %s backhaul parent clockClass %s seen on %d of %d polls: "
+                "not relaying yet"
+                % (PLUGIN, instance, forwarded['clockClass'],
+                   ctrl.ptp4l_freerun_parent_polls,
+                   FREERUN_RELAY_CONFIRM_POLLS))
+            freerun_pending = True
+            forwarded = None
+    else:
+        ctrl.ptp4l_freerun_parent_polls = 0
     ctrl.ptp4l_relayed_triple = forwarded
     if forwarded is not None:
         forwarded_clock_class = forwarded['clockClass']
@@ -4477,14 +4624,31 @@ def check_clock_class(instance):
         # classes are time-NON-traceable (PRTC time traceability lost) with
         # frequencyTraceable per Table 2 (140 TRUE, 150/160/165 FALSE). This
         # matches the local holdover ladder, which already sets timeTraceable
-        # FALSE at cc140. currentUtcOffsetValid stays valid: the parent is
-        # still present (SLAVE+gmPresent), so the UTC offset remains known.
+        # FALSE at cc140.
         traceability = CLOCKCLASS_EXTENDED_TRACEABILITY.get(
             forwarded_clock_class,
             {'timeTraceable': True, 'frequencyTraceable': True})
         time_traceable = traceability['timeTraceable']
         frequency_traceable = traceability['frequencyTraceable']
-        current_utc_offset_valid = True
+        # timeTraceable MIRRORS the parent when the backhaul reports it, for the
+        # same reason as frequencyTraceable below; Table 2 is the fallback.
+        if forwarded.get('timeTraceable') is not None:
+            time_traceable = bool(forwarded['timeTraceable'])
+        # frequencyTraceable MIRRORS the parent when the backhaul reports it
+        # (G.8275.1 clause 6.4 NOTE 3 / Table V.3 locked mode). The Table 2
+        # value above is only the fallback: a GM that advertises cc140 without
+        # a Category-1 frequency source sends frequencyTraceable FALSE, and
+        # this leader must relay that rather than assert its own TRUE.
+        if forwarded.get('frequencyTraceable') is not None:
+            frequency_traceable = bool(forwarded['frequencyTraceable'])
+        # currentUtcOffsetValid now MIRRORS the backhaul receiver rather than
+        # being forced true. Forcing it true paired a relayed cc140 (with
+        # clockAccuracy 0xfe / OSLV 0xffff -- unknown/worst-case) against
+        # currentUtcOffsetValid=1, an internally inconsistent announced
+        # dataset. Relaying the backhaul's own value keeps the advertised
+        # dataset self-consistent.
+        current_utc_offset_valid = bool(
+            forwarded.get('currentUtcOffsetValid', 0))
         # Backhaul is really locked again: clear any T-BC holdover timestamp
         # seeded by a prior backhaul loss, so the next loss restarts the
         # 135 -> 165 ladder from within-spec instead of a stale elapsed time.
@@ -4497,7 +4661,7 @@ def check_clock_class(instance):
         # None for every other decline reason (toggle off, not a dpll-mgr host,
         # no custody, genuine free-run), leaving new_clock_class untouched.
         backhaul_holdover = _backhaul_holdover_clock_class(
-            ctrl, base_port, ho_timer_interface)
+            ctrl, base_port, ho_timer_interface, instance=instance)
         if backhaul_holdover is not None:
             bh_class, bh_time_traceable, bh_freq_traceable = backhaul_holdover
             if bh_class != new_clock_class:
@@ -4510,7 +4674,20 @@ def check_clock_class(instance):
             frequency_traceable = bh_freq_traceable
             current_utc_offset_valid = False
 
-    if current_clock_class != new_clock_class and (
+    if freerun_pending:
+        new_clock_class = current_clock_class
+
+    # While relaying, the traceability flags follow the backhaul GM and can
+    # change without a clockClass change; write them when they do.
+    relayed_flags = None
+    if forwarded is not None:
+        relayed_flags = (str(new_clock_class), int(time_traceable),
+                         int(frequency_traceable),
+                         int(current_utc_offset_valid))
+    flags_changed = (relayed_flags is not None
+                     and relayed_flags != ctrl.ptp4l_relayed_flags)
+
+    if (current_clock_class != new_clock_class or flags_changed) and (
         not is_ts2phc_running or state != CLOCK_STATE_INVALID
     ):
         # Set clockClass and timeTraceable
@@ -4519,6 +4696,9 @@ def check_clock_class(instance):
         data['frequencyTraceable'] = int(frequency_traceable)
         data['currentUtcOffsetValid'] = int(current_utc_offset_valid)
         write_ptp4l_gm_fields(instance, data)
+        ctrl.ptp4l_relayed_flags = relayed_flags
+    elif relayed_flags is None and not freerun_pending:
+        ctrl.ptp4l_relayed_flags = None
 
     # Workaround for buggy linuxptp ptp4l parent_data_set in T-GM
     workaround_for_stale_parent_data_set(

@@ -141,7 +141,9 @@ class TestCc6PassthroughDecision(unittest.TestCase):
             self.assertEqual(
                 ptp._backhaul_forwardable_clock_class(),
                 {'clockClass': '6', 'clockAccuracy': '0x20',
-                 'offsetScaledLogVariance': '0x4e5d'})
+                 'offsetScaledLogVariance': '0x4e5d',
+                 'timeSource': ptp.G8275_TIME_SOURCE_DEFAULT,
+                 'currentUtcOffsetValid': 0})
 
     def test_backhaul_forwardable_none_when_backhaul_instance_unset(self):
         # regression: if the backhaul ptp4l instance was never identified
@@ -204,7 +206,9 @@ class TestCc6PassthroughDecision(unittest.TestCase):
             self.assertEqual(
                 ptp._backhaul_forwardable_clock_class(),
                 {'clockClass': '6', 'clockAccuracy': '0x20',
-                 'offsetScaledLogVariance': '0x4e5d'})
+                 'offsetScaledLogVariance': '0x4e5d',
+                 'timeSource': ptp.G8275_TIME_SOURCE_DEFAULT,
+                 'currentUtcOffsetValid': 0})
 
     def test_backhaul_forwardable_any_port_slave_multi_port(self):
         # Multi-port backhaul: one port LISTENING, another SLAVE. port_healthy is
@@ -333,7 +337,9 @@ class TestCc6PassthroughDecision(unittest.TestCase):
                 'clockClass': '6',
                 'clockAccuracy': ptp.G8275_CLOCK_ACCURACY_PRTC,
                 'offsetScaledLogVariance':
-                    ptp.G8275_OFFSET_SCALED_LOG_VARIANCE_PRTC})
+                    ptp.G8275_OFFSET_SCALED_LOG_VARIANCE_PRTC,
+                'timeSource': ptp.G8275_TIME_SOURCE_DEFAULT,
+                'currentUtcOffsetValid': 0})
 
     def test_tc2_e830_backhaul_cc6_ts2_1_drive_forwards(self):
         p1, p2, p3 = self._patch_full(
@@ -646,7 +652,9 @@ class TestExtendedClockClassRelay(unittest.TestCase):
                    return_value={'0': {'portState': 'SLAVE'}}):
             result = ptp._backhaul_forwardable_clock_class()
         self.assertEqual(result, {'clockClass': '6', 'clockAccuracy': '0x21',
-                                  'offsetScaledLogVariance': '0x4b32'})
+                                  'offsetScaledLogVariance': '0x4b32',
+                                  'timeSource': ptp.G8275_TIME_SOURCE_DEFAULT,
+                                  'currentUtcOffsetValid': 0})
 
     def test_issue3_triple_never_malformed_defaults_when_absent(self):
         """Parent-omitted accuracy/OSLV falls back to PRTC defaults, never 0xfe/0xffff."""
@@ -691,14 +699,33 @@ class TestExtendedClockClassRelay(unittest.TestCase):
             self.assertEqual(
                 ptp._backhaul_forwardable_clock_class()['clockClass'], '6')
 
-    def test_issue5_freerun_248_never_relayed(self):
-        for cc in ('248', '255'):
-            with patch('ptp.query_pmc', return_value=self._parent(cc, '0xfe')), \
-                 patch('ptp.query_pmc_indexed',
-                       return_value={'0': {'portState': 'SLAVE'}}):
-                self.assertIsNone(
-                    ptp._backhaul_forwardable_clock_class(),
-                    "cc%s must never be relayed" % cc)
+    def test_issue5_slave_only_255_never_relayed(self):
+        with patch('ptp.query_pmc', return_value=self._parent('255', '0xfe')), \
+             patch('ptp.query_pmc_indexed',
+                   return_value={'0': {'portState': 'SLAVE'}}):
+            self.assertIsNone(ptp._backhaul_forwardable_clock_class(),
+                              "cc255 must never be relayed")
+
+    def test_freerun_248_is_relayed_without_the_extended_toggle(self):
+        # 248 is a base T-BC class (Table 2), not the extended option: it
+        # follows the passthrough toggle only.
+        self.dpll_ctrl.monitoring_parameters = {
+            'clockclass_extended_relay': 'disabled'}
+        self.assertFalse(ptp._clockclass_extended_relay_enabled())
+        with patch('ptp.query_pmc',
+                   return_value=self._parent('248', '0xfe', '0xffff')), \
+             patch('ptp.query_pmc_indexed',
+                   return_value={'0': {'portState': 'SLAVE'}}):
+            result = ptp._backhaul_forwardable_clock_class()
+        self.assertEqual(result['clockClass'], '248')
+        self.assertEqual(result['clockAccuracy'], '0xfe')
+        self.assertEqual(result['offsetScaledLogVariance'], '0xffff')
+
+    def test_freerun_248_not_relayed_if_port_lost(self):
+        with patch('ptp.query_pmc', return_value=self._parent('248', '0xfe')), \
+             patch('ptp.query_pmc_indexed',
+                   return_value={'0': {'portState': 'LISTENING'}}):
+            self.assertIsNone(ptp._backhaul_forwardable_clock_class())
 
     def test_issue5_extended_not_relayed_if_port_lost(self):
         """Even with extended-on, cc140 is not relayed if the backhaul port is lost."""
@@ -950,6 +977,23 @@ class TestG8275ApplySiteHonoursRelayedTriple(unittest.TestCase):
         self.assertEqual(emit['clockAccuracy'], '0x29')
         self.assertEqual(emit['offsetScaledLogVariance'], '0x4b32')
 
+    def test_relayed_time_source_reaches_emit(self):
+        # The relayed timeSource is what the fronthaul is told, not the
+        # node-local GPS value (0x20) of ctrl.ptp4l_time_source.
+        triple = {'clockClass': '140', 'clockAccuracy': '0x29',
+                  'offsetScaledLogVariance': '0x4b32',
+                  'timeSource': '0xa0'}
+        ctrl = self._mk_g8275_ctrl(triple, ptp.CLOCK_STATE_LOCKED)
+        emit = self._run_and_capture_emit(ctrl, parent_class='140')
+        self.assertEqual(emit['timeSource'], '0xa0')
+
+    def test_relayed_triple_without_time_source_keeps_local(self):
+        triple = {'clockClass': '6', 'clockAccuracy': '0x20',
+                  'offsetScaledLogVariance': '0x4e5d'}
+        ctrl = self._mk_g8275_ctrl(triple, ptp.CLOCK_STATE_LOCKED)
+        emit = self._run_and_capture_emit(ctrl)
+        self.assertEqual(emit['timeSource'], '0x20')
+
     def test_relayed_triple_overrides_locked_bucket(self):
         # prc_state LOCKED AND triple set: the relayed values win the if/elif,
         # NOT the local ctrl.ptp4l_clock_accuracy bucket.
@@ -1048,7 +1092,9 @@ class TestPassthroughComposesEndToEnd(unittest.TestCase):
             result = ptp._cc6_passthrough_class(Mock(), 'ens1f0',
                                                 local_gnss_locked=False)
         self.assertEqual(result, {'clockClass': '140', 'clockAccuracy': '0x29',
-                                  'offsetScaledLogVariance': '0x4b32'})
+                                  'offsetScaledLogVariance': '0x4b32',
+                                  'timeSource': ptp.G8275_TIME_SOURCE_DEFAULT,
+                                  'currentUtcOffsetValid': 0})
 
     def test_local_gnss_lock_declines_through_real_stack(self):
         # Same real stack, but the leader is locally PRTC-locked -> decline,
@@ -1063,6 +1109,48 @@ class TestPassthroughComposesEndToEnd(unittest.TestCase):
             self.assertIsNone(
                 ptp._cc6_passthrough_class(Mock(), 'ens1f0',
                                            local_gnss_locked=True))
+
+    def _pmc_by_dataset(self, parent, time_properties):
+        def _se(instance, dataset, query_action='GET'):
+            if dataset == 'TIME_PROPERTIES_DATA_SET':
+                return time_properties
+            return parent
+        return _se
+
+    def test_cc140_relays_parent_frequency_traceable_false(self):
+        # G.8275.1 clause 6.4 NOTE 3 / Table V.3 locked mode: a T-BC relays the
+        # parent's frequencyTraceable. A GM advertising cc140 without a
+        # Category-1 frequency source sends FALSE; the leader must relay FALSE,
+        # not assert the Table 2 per-class TRUE.
+        parent = {'gm.ClockClass': '140', 'gm.ClockAccuracy': '0xfe',
+                  'gm.OffsetScaledLogVariance': '0xffff'}
+        tp = {'timeSource': '0xa0', 'currentUtcOffsetValid': 0,
+              'frequencyTraceable': 0}
+        status = {'gearshift': {'ts2_0': 'DRIVE', 'ts2_1': 'DRIVE'}}
+        with patch('ptp.query_pmc', side_effect=self._pmc_by_dataset(parent, tp)), \
+             patch('ptp.query_pmc_indexed',
+                   return_value={'0': {'portState': 'SLAVE'}}), \
+             patch.object(ptp._dpll_mgr_status, 'read', return_value=status):
+            result = ptp._cc6_passthrough_class(Mock(), 'ens1f0',
+                                                local_gnss_locked=False)
+        self.assertEqual(result['clockClass'], '140')
+        self.assertEqual(result['timeSource'], '0xa0')
+        self.assertEqual(result['currentUtcOffsetValid'], 0)
+        self.assertEqual(result['frequencyTraceable'], 0)
+
+    def test_cc6_relays_parent_frequency_traceable_true(self):
+        parent = {'gm.ClockClass': '6', 'gm.ClockAccuracy': '0x20',
+                  'gm.OffsetScaledLogVariance': '0x4e5d'}
+        tp = {'timeSource': '0x20', 'currentUtcOffsetValid': 1,
+              'frequencyTraceable': 1}
+        status = {'gearshift': {'ts2_0': 'DRIVE', 'ts2_1': 'DRIVE'}}
+        with patch('ptp.query_pmc', side_effect=self._pmc_by_dataset(parent, tp)), \
+             patch('ptp.query_pmc_indexed',
+                   return_value={'0': {'portState': 'SLAVE'}}), \
+             patch.object(ptp._dpll_mgr_status, 'read', return_value=status):
+            result = ptp._cc6_passthrough_class(Mock(), 'ens1f0',
+                                                local_gnss_locked=False)
+        self.assertEqual(result['frequencyTraceable'], 1)
 
 
 class TestForwardableSetBoundaries(unittest.TestCase):
@@ -1148,12 +1236,68 @@ class TestForwardedTraceabilityFlags(unittest.TestCase):
                 ptp.CLOCKCLASS_EXTENDED_TRACEABILITY[cc]['timeTraceable'],
                 "cc%s must advertise timeTraceable=FALSE" % cc)
 
-    def test_mapping_keys_match_forwardable_extended_set(self):
-        # Every relayable extended class has a Table 2 flag entry (no class can
-        # be forwarded without defined traceability flags).
+    def test_mapping_keys_match_the_forwardable_out_of_spec_sets(self):
+        # Every relayable extended or free-run class has a Table 2 flag entry
+        # (no class can be forwarded without defined traceability flags).
         self.assertEqual(
             set(ptp.CLOCKCLASS_EXTENDED_TRACEABILITY),
-            set(ptp.CLOCKCLASS_EXTENDED_FORWARDABLE))
+            set(ptp.CLOCKCLASS_EXTENDED_FORWARDABLE)
+            | set(ptp.CLOCKCLASS_FREERUN_FORWARDABLE))
+
+    def test_freerun_248_is_never_time_or_frequency_traceable(self):
+        entry = ptp.CLOCKCLASS_EXTENDED_TRACEABILITY['248']
+        self.assertFalse(entry['timeTraceable'])
+        self.assertFalse(entry['frequencyTraceable'])
+
+
+class TestLocalGnssLockedUsesActiveReference(unittest.TestCase):
+    """Local GNSS lock is False while the backhaul is in DRIVE.
+
+    DPLL locked + ts2phc running is not "locally GNSS-locked" while
+    dpll-mgr has the backhaul (ptp_bh) in DRIVE (PTP primary).
+    """
+
+    def setUp(self):
+        self._saved = ptp._dpll_mgr_instance_name
+        ptp._dpll_mgr_instance_name = 'dpll-mgr1'
+
+    def tearDown(self):
+        ptp._dpll_mgr_instance_name = self._saved
+
+    def _call(self, status, running=True, state=None):
+        state = ptp.CLOCK_STATE_LOCKED_HO_ACQ if state is None else state
+        with patch.object(ptp._dpll_mgr_status, 'read', return_value=status):
+            return ptp._local_gnss_locked(running, state)
+
+    def test_backhaul_drive_is_not_local(self):
+        # SDP0 active, GNSS ts2phc PARKed but running.
+        st = {'gearshift': {'ptp_bh': 'DRIVE', 'ts2_0': 'PARK',
+                            'ts2_1': 'DRIVE'}}
+        self.assertFalse(self._call(st))
+
+    def test_gnss_drive_is_local(self):
+        st = {'gearshift': {'ptp_bh': 'PARK', 'ts2_0': 'DRIVE',
+                            'ts2_1': 'DRIVE'}}
+        self.assertTrue(self._call(st))
+
+    def test_holdover_state_is_not_local(self):
+        st = {'gearshift': {'ptp_bh': 'PARK', 'ts2_0': 'DRIVE'}}
+        self.assertFalse(self._call(st, state=ptp.CLOCK_STATE_HOLDOVER))
+
+    def test_no_status_keeps_legacy(self):
+        self.assertTrue(self._call(None))
+
+    def test_no_gearshift_keeps_legacy(self):
+        self.assertTrue(self._call({'current_master': 'GNSS_REF4P'}))
+
+    def test_not_dpll_mgr_host_keeps_legacy(self):
+        ptp._dpll_mgr_instance_name = None
+        st = {'gearshift': {'ptp_bh': 'DRIVE'}}
+        self.assertTrue(self._call(st))
+
+    def test_ts2phc_not_running_is_not_local(self):
+        st = {'gearshift': {'ptp_bh': 'PARK', 'ts2_0': 'DRIVE'}}
+        self.assertFalse(self._call(st, running=False))
 
 
 if __name__ == '__main__':
