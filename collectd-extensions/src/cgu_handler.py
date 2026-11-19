@@ -90,6 +90,34 @@ class CguHandler:
             )
         )
 
+    def read_input_pins_now(self, clock_id, device_type):
+        """Return the device input pins read from netlink now.
+
+        Reads the input pins of the clock_id device of device_type from
+        netlink rather than from the per-poll cache.
+
+        Each pin entry carries its parent device's lock_status, so lock status
+        and pin states come from one consistent dump. The per-poll cache is
+        left untouched so other consumers in this poll keep a stable view.
+        Returns [] if netlink is unavailable or the read fails.
+        """
+        if not self._dpll:
+            return []
+        try:
+            pins = self._dpll.get_all_pins()
+        except (NetlinkException, ValueError) as err:
+            collectd.warning(f"{PLUGIN} Failed to read DPLL pins, reason: {err}")
+            return []
+        return list(
+            filter(
+                lambda pin:
+                pin.dev_clock_id == clock_id and
+                pin.dev_type == device_type and
+                pin.pin_direction == PinDirection.INPUT,
+                pins
+            )
+        )
+
     def get_current_pin_reference(self, device):
         """Search the pin disciplining the device's locking state"""
 

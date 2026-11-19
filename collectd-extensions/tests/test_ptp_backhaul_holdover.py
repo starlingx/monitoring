@@ -71,6 +71,10 @@ class TestBackhaulHoldoverClockClass(unittest.TestCase):
         self.ctrl = Mock()
         self.ctrl.instance_name = 'ptp01fh'
         self.ctrl.ptp4l_clock_class = '6'
+        # Latched genuine PARENT class. setUp models "last relayed
+        # a healthy cc6 parent", so default it to '6'. Mock would otherwise
+        # auto-create a truthy attribute and mask the real gate logic.
+        self.ctrl.ptp4l_parent_pre_loss_class = '6'
         self.ctrl.holdover_timestamp = {}
         self.ctrl.monitoring_parameters = {'holdover_seconds': 14400}
 
@@ -159,21 +163,40 @@ class TestBackhaulHoldoverClockClass(unittest.TestCase):
         self.assertEqual(result, ('165', False, False))
 
     def test_parent_already_out_of_spec_goes_straight_to_165(self):
-        """Pre-loss parent was 140 -> straight to 165 even within window."""
-        self.ctrl.ptp4l_clock_class = '140'
+        """Pre-loss PARENT was 140 -> straight to 165 even within window."""
+        self.ctrl.ptp4l_parent_pre_loss_class = '140'
         self.mock_tu.delta_seconds.return_value = 60  # within window
         result = self._call()
         self.assertEqual(result, ('165', False, False))
 
     def test_parent_out_of_spec_150_160_go_straight_to_165(self):
-        """Pre-loss parent 150 or 160 (Cat2/Cat3) -> straight to 165."""
+        """Pre-loss PARENT 150 or 160 (Cat2/Cat3) -> straight to 165."""
         self.mock_tu.delta_seconds.return_value = 60  # within window
         for cls in ('150', '160'):
-            self.ctrl.ptp4l_clock_class = cls
+            self.ctrl.ptp4l_parent_pre_loss_class = cls
             self.ctrl.holdover_timestamp = {}
             self.assertEqual(
                 self._call(), ('165', False, False),
                 msg="parent %s must go straight to 165" % cls)
+
+    def test_parent_in_freerun_248_goes_straight_to_165(self):
+        """Pre-loss PARENT was free-running (248): no holdover spec to spend."""
+        self.ctrl.ptp4l_parent_pre_loss_class = '248'
+        self.mock_tu.delta_seconds.return_value = 60  # within window
+        self.assertEqual(self._call(), ('165', False, False))
+
+    def test_latched_parent_gates_not_own_class(self):
+        """Latched parent class gates 135 vs 165, not the leader's own.
+
+        Leader's OWN last class is 165 (prior holdover) but the latched
+        PARENT was within-spec 6 -> next loss must restart at 135, NOT skip
+        to 165. This is the consecutive-holdover-cycle defect.
+        """
+        self.ctrl.ptp4l_clock_class = '165'          # leader's own prior class
+        self.ctrl.ptp4l_parent_pre_loss_class = '6'  # genuine parent was cc6
+        self.ctrl.holdover_timestamp = {}            # relock cleared it
+        self.mock_tu.delta_seconds.return_value = 0  # freshly re-seeded
+        self.assertEqual(self._call(), ('135', True, False))
 
     def test_relock_reset_restarts_ladder_at_135(self):
         """After backhaul re-lock clears the timestamp, a fresh loss starts 135.
@@ -193,6 +216,36 @@ class TestBackhaulHoldoverClockClass(unittest.TestCase):
             self.ctrl.holdover_timestamp[self.HO_IFACE], self._now)
 
     # ---- gate (negative / boundary cases) -----------------------------
+
+    # ---- stale status.json snapshot (holdover_duration_s frozen) -------
+    #
+    # dpll-mgr writes status.json only on a lock/master/pin change, so in a
+    # steady holdover holdover_duration_s stays at its value at the last write
+    # (about 0 on holdover entry, as observed on a GNR-D system). The live
+    # elapsed time is holdover_duration_s + (now - status['timestamp']).
+
+    def _stamp(self, age_s, millis='972'):
+        """dpll-mgr timestamp format: ISO 8601 UTC with milliseconds."""
+        written = self._now - timedelta(seconds=age_s)
+        return written.strftime('%Y-%m-%dT%H:%M:%S') + '.%sZ' % millis
+
+    def test_seed_backdated_by_duration_plus_snapshot_age(self):
+        """Seed t0 = now - (holdover_duration_s + snapshot age)."""
+        self._status['holdover_duration_s'] = 10
+        self._status['timestamp'] = self._stamp(50, millis='000')
+        self.mock_tu.delta_seconds.return_value = 60
+        self._call()
+        self.assertEqual(
+            self.ctrl.holdover_timestamp[self.HO_IFACE],
+            self._now - timedelta(seconds=60))
+
+    def test_status_timestamp_without_millis_is_accepted(self):
+        """Timestamp without fractional seconds is parsed too."""
+        written = self._now - timedelta(seconds=30)
+        self._status['holdover_duration_s'] = 0
+        self._status['timestamp'] = written.strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.mock_tu.delta_seconds.return_value = 30
+        self.assertEqual(self._call(), ('135', True, False))
 
     def test_not_in_holdover_returns_none_freerun(self):
         """DPLL genuinely free-run (not in holdover) -> None (caller -> 248)."""
@@ -232,6 +285,59 @@ class TestBackhaulHoldoverClockClass(unittest.TestCase):
         self.ctrl_status_none.read.return_value = None
         with patch('ptp._dpll_mgr_status', self.ctrl_status_none):
             self.assertIsNone(self._call())
+
+    def test_fresh_holdover_advertises_135_immediately(self):
+        """A fresh backhaul-loss holdover advertises 135 on the first poll.
+
+        There is no timer grace (it added a poll of delay); reference
+        switches are held by the caller instead.
+        """
+        self._status['holdover_duration_s'] = 1
+        self.mock_tu.delta_seconds.return_value = 0
+        self.assertEqual(self._call(), ('135', True, False))
+
+
+class TestDpllMgrHoldoverElapsed(unittest.TestCase):
+    """_dpll_mgr_holdover_elapsed_s / _dpll_mgr_status_age_s helpers."""
+
+    def setUp(self):
+        self._now = datetime(2024, 1, 1, 10, 0, 0)
+        self._tu = patch('ptp.timeutils')
+        self.mock_tu = self._tu.start()
+        self.mock_tu.utcnow.return_value = self._now
+
+    def tearDown(self):
+        self._tu.stop()
+
+    def _stamp(self, age_s):
+        written = self._now - timedelta(seconds=age_s)
+        return written.strftime('%Y-%m-%dT%H:%M:%S') + '.000Z'
+
+    def test_adds_snapshot_age(self):
+        status = {'holdover_duration_s': 7, 'timestamp': self._stamp(13)}
+        self.assertAlmostEqual(ptp._dpll_mgr_holdover_elapsed_s(status), 20.0)
+
+    def test_no_timestamp_returns_raw_duration(self):
+        self.assertEqual(
+            ptp._dpll_mgr_holdover_elapsed_s({'holdover_duration_s': 42}),
+            42.0)
+
+    def test_missing_duration_returns_none(self):
+        self.assertIsNone(
+            ptp._dpll_mgr_holdover_elapsed_s({'timestamp': self._stamp(5)}))
+
+    def test_unusable_duration_returns_none(self):
+        self.assertIsNone(ptp._dpll_mgr_holdover_elapsed_s(
+            {'holdover_duration_s': 'x', 'timestamp': self._stamp(5)}))
+
+    def test_empty_status_returns_none(self):
+        self.assertIsNone(ptp._dpll_mgr_holdover_elapsed_s({}))
+        self.assertIsNone(ptp._dpll_mgr_holdover_elapsed_s(None))
+
+    def test_future_timestamp_clamped_to_zero_age(self):
+        """Clock skew: snapshot newer than now -> age 0, not negative."""
+        status = {'holdover_duration_s': 5, 'timestamp': self._stamp(-30)}
+        self.assertEqual(ptp._dpll_mgr_holdover_elapsed_s(status), 5.0)
 
 
 class _Restore:

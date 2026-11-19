@@ -164,6 +164,12 @@ _dpll_mgr_backhaul_base_port = None
 # None until the backhaul instance is identified at config parse.
 _dpll_mgr_backhaul_instance = None
 
+# DPLL input package labels (e.g. 'REF4P', 'REF0N') that dpll-mgr uses as
+# time/phase references, from the dpll<N>.pin_priority_map entries in its
+# config whose priority is below the disconnect sentinel. Used to detect a
+# DPLL reference switch in progress. Empty until parsed.
+_dpll_mgr_time_ref_labels = frozenset()
+
 
 def _get_ptp_options_path():
     os_type = _get_os_release()
@@ -329,6 +335,15 @@ CLOCKCLASS_PASSTHROUGH_PARAM = 'clockclass_passthrough'
 # The toggle is the opt-out for a mixed domain containing third-party clocks
 # that do not implement the extended-clockClass option.
 CLOCKCLASS_EXTENDED_RELAY_PARAM = 'clockclass_extended_relay'
+# Upper bound for holding the advertised class while the DPLL is switching to
+# another live time reference (see _dpll_reference_switch_in_progress). The
+# zl3073x takes about 10-12 s to lock a new reference. Past
+# this bound the hold is dropped and the normal holdover decision applies, so
+# a switch that never completes cannot hide a real holdover. Fixed in code, not
+# an operator setting.
+DPLL_REF_SWITCH_HOLD_MAX_SECONDS = 30
+# dpll-mgr pin_priority_map priority that means "disconnected".
+DPLL_MGR_PIN_PRIORITY_DISCONNECT = 15
 # clockClass values that represent a genuinely locked/traceable upstream GM
 # worth forwarding. Anything else (holdover/free-run/slave-only, i.e. >= 128
 # per G.8275.1) means the backhaul is not a usable time source to pass through.
@@ -551,6 +566,22 @@ class PTP_ctrl_object:
         # Consecutive polls on which the backhaul parent was in free-run (248);
         # gates the relay of 248 (see FREERUN_RELAY_CONFIRM_POLLS).
         self.ptp4l_freerun_parent_polls = 0
+        # True for a poll in which check_clock_class() held the advertised
+        # class during a DPLL reference switch. handle_ptp4l_g8275_fields()
+        # then leaves the advertised announce dataset untouched, so the held
+        # clockClass is not paired with a holdover clockAccuracy/OSLV/
+        # timeSource. Reset every poll.
+        self.ptp4l_reselect_hold = False
+        # First poll at which a DPLL reference switch was seen for this leader
+        # (bounds the reselect hold), or None.
+        self.ptp4l_ref_switch_since = None
+        # The genuine PARENT clockClass last seen while this leader was relaying
+        # a backhaul GM (cc6/extended passthrough), latched so the T-BC holdover
+        # ladder can gate 135-vs-165 on the PARENT's pre-loss class per G.8275.1
+        # App. VII -- NOT on this leader's own last-advertised class (which, on a
+        # consecutive-cycle re-run, is its own prior 165 and would wrongly skip
+        # 135). Reset to None on any DPLL relock.
+        self.ptp4l_parent_pre_loss_class = None
         self.ptp4l_utc_offset_nanoseconds = 37 * NANOSECONDS_IN_A_SECOND
         self.ptp4l_announce_settings = {}
 
@@ -915,6 +946,41 @@ def read_instance_monitoring_config():
                 )
 
 
+def _parse_dpll_mgr_time_ref_labels(config):
+    """Return the DPLL package labels dpll-mgr uses as time references.
+
+    dpll-mgr config 'dpll' holds one entry per DPLL device, each with a
+    pin_priority_map such as 'GNSS_REF4P:12, SDP0_REF0N:0'. The key is
+    <source>_<package label>; the package label (REF4P) is what the kernel
+    DPLL netlink API reports as pin_package_label. Entries at the disconnect
+    priority (15) are not references on that device. SyncE recovered-clock
+    inputs are not in this map (they are configured under 'synce' and
+    'dpll_policy'), so the result is the time/phase references only.
+    """
+    labels = set()
+    dplls = config.get('dpll', {}) if isinstance(config, dict) else {}
+    if not isinstance(dplls, dict):
+        return labels
+    for dev_cfg in dplls.values():
+        if not isinstance(dev_cfg, dict):
+            continue
+        prio_map = dev_cfg.get('pin_priority_map')
+        if not isinstance(prio_map, str):
+            continue
+        for entry in prio_map.split(','):
+            name, _, prio = entry.strip().partition(':')
+            name = name.strip()
+            if not name or '_' not in name:
+                continue
+            try:
+                if int(prio.strip()) >= DPLL_MGR_PIN_PRIORITY_DISCONNECT:
+                    continue
+            except ValueError:
+                continue
+            labels.add(name.rsplit('_', 1)[1])
+    return labels
+
+
 def read_dpll_mgr_config():
     """Read dpll-mgr config and set ctrl.is_managed_by_dpll_mgr flag."""
     # reset the per-read dpll-mgr globals up front, before the
@@ -927,9 +993,11 @@ def read_dpll_mgr_config():
     global _dpll_mgr_instance_name
     global _dpll_mgr_backhaul_base_port
     global _dpll_mgr_backhaul_instance
+    global _dpll_mgr_time_ref_labels
     _dpll_mgr_instance_name = None
     _dpll_mgr_backhaul_base_port = None
     _dpll_mgr_backhaul_instance = None
+    _dpll_mgr_time_ref_labels = frozenset()
 
     filenames = glob(PTPINSTANCE_PATH + 'dpll-mgr-*.json')
     if not filenames:
@@ -972,6 +1040,9 @@ def read_dpll_mgr_config():
                         ts2_uds = ts2_uds[4:]
                     if ts2_uds:
                         _dpll_mgr_ts2phc_channel_by_uds[ts2_uds] = channel_name
+            _dpll_mgr_time_ref_labels = frozenset(
+                _dpll_mgr_time_ref_labels
+                | _parse_dpll_mgr_time_ref_labels(config))
         except (json.JSONDecodeError, IOError) as exc:
             collectd.warning("%s Failed to parse dpll-mgr config %s: %s"
                              % (PLUGIN, filename, exc))
@@ -2522,6 +2593,15 @@ def handle_ptp4l_g8275_fields(instance):
     # here -- that is what produced the malformed pair (relayed cc6/140 beside a
     # local 0xfe/0xffff). Keep the relayed values; only timeSource tracks the
     # relayed-GM semantics.
+    # Reference switch hold: check_clock_class() kept the current
+    # clockClass while the DPLL locks another live time reference. Keep
+    # the rest of the announce dataset as advertised too; applying the local
+    # HOLDOVER bucket here would pair the held class with 0xfe/0xffff/0xa0.
+    if getattr(ctrl, 'ptp4l_reselect_hold', False) is True:
+        collectd.info("%s %s DPLL reference switch: holding announce fields"
+                      % (PLUGIN, instance))
+        return
+
     relayed_triple = ctrl.ptp4l_relayed_triple
     if relayed_triple is not None:
         ctrl.ptp4l_announce_settings['clockAccuracy'] = \
@@ -4177,6 +4257,93 @@ def _leader_custody_confirmed(base_port):
     return gear == GEARSHIFT_DRIVE
 
 
+def _dpll_reference_switch_in_progress(base_port, cached_state=None):
+    """Return True if the PPS DPLL serving base_port is switching references.
+
+    On GNR-D the zl3073x does not switch references hitlessly. When dpll-mgr
+    drops the active time reference (e.g. SDP0 after the backhaul goes
+    LISTENING), or a higher-priority reference returns (revertive switch),
+    the PPS DPLL reports HOLDOVER for ~10-12 s while it locks the other
+    input, even though that input is live the whole time. The EEC
+    (frequency) DPLL stays locked throughout.
+
+    This is a switch, not a loss of time traceability, when the PPS DPLL is in
+    HOLDOVER and at least one dpll-mgr time-reference input on it is
+    SELECTABLE or CONNECTED. The zl3073x reports an input with no signal as
+    DISCONNECTED, and dpll-mgr disconnects the SDP inputs when the backhaul has
+    no grandmaster, so on a genuine total loss no time reference qualifies and
+    this returns False.
+
+    The class decision earlier in the poll uses the DPLL state cached at the
+    start of the poll, while dpll-mgr's status.json may already be newer, so
+    the two can disagree around a switch (the cache can say locked while
+    dpll-mgr has entered holdover, and the reverse at lock completion, which
+    would produce a free-run 248). This check therefore reads the pins
+    fresh. It also returns True when the cached state was HOLDOVER but the
+    fresh dump shows the DPLL locked on a time reference: the switch has just
+    completed and the degraded class computed from the stale state must not
+    be written. cached_state is passed only for local decisions (not for a
+    relayed backhaul class).
+
+    Only applies on a dpll-mgr host with a parsed pin map. SyncE (MUX) inputs
+    are excluded: a frequency-only input does not restore time traceability.
+    Lock status and pin states are taken from the same netlink pin dump so they
+    are mutually consistent.
+    """
+    if not _dpll_mgr_instance_name or not _dpll_mgr_time_ref_labels:
+        return False
+    interface = interfaces.get(base_port, None)
+    if interface is None:
+        return False
+    clock_id = interface.get_switch_id()
+    pins = cgu_handler.read_input_pins_now(clock_id, DeviceType.PPS)
+    if not pins:
+        return False
+    time_refs = [pin for pin in pins
+                 if pin.pin_package_label in _dpll_mgr_time_ref_labels
+                 and pin.pin_type != PinType.MUX]
+    lock = pins[0].lock_status
+    if lock == CLOCK_STATE_HOLDOVER:
+        # Switching: holding over while another time reference is live.
+        return any(pin.pin_state in (PinState.SELECTABLE, PinState.CONNECTED)
+                   for pin in time_refs)
+    if cached_state == CLOCK_STATE_HOLDOVER and \
+            lock in (CLOCK_STATE_LOCKED, CLOCK_STATE_LOCKED_HO_ACQ):
+        # Switch just completed: the poll's cached HOLDOVER is stale.
+        return any(pin.pin_state == PinState.CONNECTED for pin in time_refs)
+    return False
+
+
+def _reference_switch_hold(ctrl, instance, base_port, cached_state=None):
+    """Return True if this poll should hold the advertised class.
+
+    Holds while _dpll_reference_switch_in_progress() is True, for at most
+    DPLL_REF_SWITCH_HOLD_MAX_SECONDS from the first poll that saw the switch.
+    Tracks the start per leader in ctrl.ptp4l_ref_switch_since.
+    """
+    if not _dpll_reference_switch_in_progress(base_port, cached_state):
+        ctrl.ptp4l_ref_switch_since = None
+        return False
+    now = timeutils.utcnow()
+    since = getattr(ctrl, 'ptp4l_ref_switch_since', None)
+    if since is None:
+        ctrl.ptp4l_ref_switch_since = now
+        since = now
+    hold_max = DPLL_REF_SWITCH_HOLD_MAX_SECONDS
+    elapsed = timeutils.delta_seconds(since, now)
+    if elapsed > hold_max:
+        collectd.info(
+            "%s %s DPLL reference switch still in progress after %.0fs "
+            "(> %ds): no longer holding clockClass"
+            % (PLUGIN, instance, elapsed, hold_max))
+        return False
+    collectd.info(
+        "%s %s DPLL reference switch in progress (%.0fs): holding "
+        "advertised clockClass and announce fields"
+        % (PLUGIN, instance, elapsed))
+    return True
+
+
 def _local_prtc_is_active_reference():
     """Return whether dpll-mgr says the local PRTC (GNSS) is the active source.
 
@@ -4271,6 +4438,57 @@ def _cc6_passthrough_class(ctrl, base_port, local_gnss_locked=False,
     return forwardable
 
 
+def _dpll_mgr_status_age_s(status):
+    """Return the age in seconds of a dpll-mgr status snapshot, or None.
+
+    The age is now minus the snapshot's 'timestamp' field (ISO 8601 UTC,
+    e.g. '2026-11-18T15:35:07.972Z'). Returns None when the field is missing
+    or unparseable. A negative age (clock skew) is clamped to 0.
+    """
+    stamp = status.get('timestamp') if status else None
+    if not stamp:
+        return None
+    written = None
+    for fmt in ('%Y-%m-%dT%H:%M:%S.%fZ', '%Y-%m-%dT%H:%M:%SZ'):
+        try:
+            written = datetime.datetime.strptime(str(stamp), fmt)
+            break
+        except (TypeError, ValueError):
+            continue
+    if written is None:
+        return None
+    try:
+        age = (timeutils.utcnow() - written).total_seconds()
+    except (TypeError, AttributeError):
+        return None
+    return max(age, 0.0)
+
+
+def _dpll_mgr_holdover_elapsed_s(status):
+    """Return the live seconds elapsed in DPLL holdover, or None.
+
+    dpll-mgr computes holdover_duration_s when it writes status.json, and it
+    writes the file only on a lock, master or pin-state change. In a steady
+    holdover the file is not rewritten, so holdover_duration_s stays at the
+    value it had at the last write (about 0 on holdover entry). The live value
+    is therefore holdover_duration_s plus the age of the snapshot.
+
+    Falls back to the raw holdover_duration_s if the snapshot has no usable
+    timestamp (older dpll-mgr). Returns None if holdover_duration_s is absent
+    or unusable.
+    """
+    if not status or 'holdover_duration_s' not in status:
+        return None
+    try:
+        duration = float(status.get('holdover_duration_s'))
+    except (TypeError, ValueError):
+        return None
+    age = _dpll_mgr_status_age_s(status)
+    if age is None:
+        return duration
+    return duration + age
+
+
 def _backhaul_holdover_clock_class(ctrl, base_port, ho_timer_interface,
                                    instance=None):
     """Return the local T-BC holdover clockClass on genuine backhaul loss, or None.
@@ -4314,7 +4532,9 @@ def _backhaul_holdover_clock_class(ctrl, base_port, ho_timer_interface,
     relayed parent class while the passthrough was active).
 
     Returns a (clock_class, time_traceable, frequency_traceable) tuple, or None
-    to leave the caller's local decision untouched (fail-safe).
+    to leave the caller's local decision untouched (fail-safe). A DPLL
+    reference switch in progress is handled by the caller
+    (_reference_switch_hold), not here.
     """
     if not _dpll_mgr_instance_name:
         return None
@@ -4335,29 +4555,38 @@ def _backhaul_holdover_clock_class(ctrl, base_port, ho_timer_interface,
     if instance is None:
         instance = getattr(ctrl, 'instance_name', '?')
 
-    # Pre-loss parent class (last advertised while relaying). If it was already
-    # out-of-spec, G.8275.1 App. VII requires going straight to 165.
-    pre_loss_class = str(getattr(ctrl, 'ptp4l_clock_class', CLOCK_CLASS_248))
+    # Pre-loss PARENT class: the genuine backhaul GM clockClass this leader
+    # last relayed (latched in ptp4l_parent_pre_loss_class while the passthrough
+    # was active), NOT this leader's own last-advertised clockClass. On a
+    # consecutive-cycle holdover re-run the leader's own class is its prior 165,
+    # which would wrongly skip 135; the latched parent class is still the
+    # within-spec 6/7/135 that gates 135 first per G.8275.1 App. VII. Falls back
+    # to the leader's own class only if nothing was latched (older state), then
+    # to 248.
+    pre_loss_class = str(
+        getattr(ctrl, 'ptp4l_parent_pre_loss_class', None)
+        or getattr(ctrl, 'ptp4l_clock_class', CLOCK_CLASS_248))
+    # A free-running parent (248) has no holdover specification to spend: this
+    # leader was never within spec, so it goes straight to the out-of-spec class.
     parent_was_out_of_spec = pre_loss_class in (
-        CLOCK_CLASS_140, CLOCK_CLASS_150, CLOCK_CLASS_160, CLOCK_CLASS_165)
+        CLOCK_CLASS_140, CLOCK_CLASS_150, CLOCK_CLASS_160, CLOCK_CLASS_165,
+        CLOCK_CLASS_248)
 
     # collectd owns the within-spec clock: seed our own holdover timestamp,
     # then age it against holdover_seconds. Anchor t0 to the ACTUAL DPLL
     # holdover entry rather than the first collectd poll that observes it:
-    # dpll-mgr publishes holdover_duration_s (seconds elapsed in holdover), so
-    # back-date the seed by that amount. This removes the detection lag
-    # (collectd poll cadence + relay-cache latency) that otherwise pushed the
-    # 135->165 boundary later than the configured holdover_seconds window.
-    # Fall back to "now" if the field is missing/unusable (older dpll-mgr).
+    # back-date the seed by the live elapsed holdover time
+    # (_dpll_mgr_holdover_elapsed_s: holdover_duration_s plus snapshot age).
+    # This removes the detection lag (collectd poll cadence + relay-cache
+    # latency) that otherwise pushed the 135->165 boundary later than the
+    # configured holdover_seconds window. Fall back to "now" if the field is
+    # missing/unusable (older dpll-mgr).
     if (ho_timer_interface not in ctrl.holdover_timestamp
             or not ctrl.holdover_timestamp[ho_timer_interface]):
         seed = timeutils.utcnow()
-        try:
-            elapsed = float(status.get('holdover_duration_s', 0))
-            if elapsed > 0:
-                seed = seed - datetime.timedelta(seconds=elapsed)
-        except (TypeError, ValueError):
-            elapsed = 0
+        elapsed = _dpll_mgr_holdover_elapsed_s(status) or 0
+        if elapsed > 0:
+            seed = seed - datetime.timedelta(seconds=elapsed)
         ctrl.holdover_timestamp[ho_timer_interface] = seed
         collectd.info(
             "%s %s backhaul-loss T-BC holdover: seeding holdover timestamp "
@@ -4579,6 +4808,21 @@ def check_clock_class(instance):
     # really-locked + DRIVE custody); fail-safe returns None and leaves the
     # local decision untouched.
     local_gnss_locked = _local_gnss_locked(is_ts2phc_running, state)
+    # Any DPLL relock -- including a GNSS relock (not just a backhaul re-lock) --
+    # ends the current holdover episode. Clear the T-BC holdover timestamp and
+    # the latched parent class now, so a subsequent backhaul loss restarts the
+    # 135 -> 165 ladder from within-spec instead of inheriting a stale aged
+    # timestamp and an already-out-of-spec parent class. With GNSS primary
+    # the backhaul is never restored between holdover cycles -- GNSS relocks --
+    # so this is the only place the clear runs on that path.
+    if local_gnss_locked:
+        if ctrl.holdover_timestamp.get(ho_timer_interface):
+            collectd.info(
+                "%s %s GNSS relock: clearing T-BC holdover timestamp and "
+                "latched parent class (ladder restarts at 135 on next loss)"
+                % (PLUGIN, instance))
+        ctrl.holdover_timestamp[ho_timer_interface] = None
+        ctrl.ptp4l_parent_pre_loss_class = None
     forwarded = _cc6_passthrough_class(ctrl, base_port,
                                        local_gnss_locked=local_gnss_locked,
                                        instance=instance)
@@ -4616,6 +4860,11 @@ def check_clock_class(instance):
                    forwarded['clockAccuracy'],
                    forwarded['offsetScaledLogVariance'], new_clock_class))
         new_clock_class = forwarded_clock_class
+        # Latch the genuine PARENT class while we are still relaying it, so that
+        # when the backhaul is later lost the T-BC holdover ladder gates 135-vs-
+        # 165 on the real pre-loss parent class rather than on this leader's own
+        # last-advertised (possibly already-165) class.
+        ctrl.ptp4l_parent_pre_loss_class = forwarded_clock_class
         data['clockAccuracy'] = forwarded['clockAccuracy']
         data['offsetScaledLogVariance'] = forwarded['offsetScaledLogVariance']
         # Traceability flags follow G.8275.1 Table 2 for the forwarded class
@@ -4676,6 +4925,25 @@ def check_clock_class(instance):
 
     if freerun_pending:
         new_clock_class = current_clock_class
+        # Keep the announce fields of the held class as well (see below).
+        ctrl.ptp4l_reselect_hold = True
+
+    # DPLL reference switch: while the PPS DPLL is locking another live
+    # time reference it reports HOLDOVER for ~10-12 s.
+    # Keep what is already advertised (class and, via ptp4l_reselect_hold, the
+    # announce fields) instead of whatever degraded class the HOLDOVER state
+    # produced above (135 from the backhaul ladder, or 248 from the local path
+    # when no holdover timestamp exists). Bounded by
+    # DPLL_REF_SWITCH_HOLD_MAX_SECONDS. A relayed backhaul class is never held:
+    # it is the live parent's class, not a degraded value from the DPLL state.
+    if new_clock_class == current_clock_class:
+        # Nothing degraded to hold back: end any tracked switch episode so the
+        # next switch starts its hold bound from zero.
+        ctrl.ptp4l_ref_switch_since = None
+    elif forwarded is None and _reference_switch_hold(
+            ctrl, instance, base_port, cached_state=state):
+        new_clock_class = current_clock_class
+        ctrl.ptp4l_reselect_hold = True
 
     # While relaying, the traceability flags follow the backhaul GM and can
     # change without a clockClass change; write them when they do.
@@ -5885,6 +6153,7 @@ def read_func():
             # a T-BC relay via process_ptp_bc) cannot have handle_ptp4l_g8275_
             # fields() read a stale relayed triple from a previous poll.
             ctrl.ptp4l_relayed_triple = None
+            ctrl.ptp4l_reselect_hold = False
             # Removed redundant call to check_time_drift()
             # Handled in check_ptp_regular() above
             # Manage PTP clock class only for configured follower PHC clocks

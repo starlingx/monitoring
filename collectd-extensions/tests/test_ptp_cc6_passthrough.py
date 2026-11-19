@@ -1014,6 +1014,24 @@ class TestG8275ApplySiteHonoursRelayedTriple(unittest.TestCase):
         self.assertEqual(emit['clockAccuracy'], '0x20')
         self.assertEqual(emit['offsetScaledLogVariance'], '0x4e5d')
 
+    def test_reselect_hold_skips_holdover_bucket(self):
+        # check_clock_class() held the class during a DPLL reference switch
+        # and set ptp4l_reselect_hold. The writer must NOT apply the HOLDOVER
+        # bucket (that wrote cc6 beside 0xfe/0xffff/0xa0).
+        ctrl = self._mk_g8275_ctrl(None, ptp.CLOCK_STATE_HOLDOVER)
+        ctrl.ptp4l_reselect_hold = True
+        emit = self._run_and_capture_emit(ctrl, parent_class='6')
+        self.assertEqual(emit, {})
+
+    def test_no_reselect_hold_applies_holdover_bucket(self):
+        ctrl = self._mk_g8275_ctrl(None, ptp.CLOCK_STATE_HOLDOVER)
+        ctrl.ptp4l_prtc_type = next(iter(ptp.G8275_PRC_HOLDOVER))
+        ctrl.ptp4l_reselect_hold = False
+        emit = self._run_and_capture_emit(ctrl, parent_class='6')
+        self.assertEqual(
+            emit['clockAccuracy'],
+            ptp.G8275_PRC_HOLDOVER[ctrl.ptp4l_prtc_type]['clockAccuracy'])
+
     def test_relayed_triple_never_emits_malformed_pair(self):
         # A relayed locked/extended class must never be emitted beside the
         # 0xfe/0xffff local-freerun bucket (the malformed-pair signature).
