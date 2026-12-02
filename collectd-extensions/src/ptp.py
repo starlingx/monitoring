@@ -170,6 +170,11 @@ _dpll_mgr_backhaul_instance = None
 # DPLL reference switch in progress. Empty until parsed.
 _dpll_mgr_time_ref_labels = frozenset()
 
+# zl3073x package labels of the two SyncE recovered-clock inputs. The driver
+# generates the label from the chip input index, so it is the same on every
+# board, unlike the pin type which comes from the board ACPI table.
+ZL3073X_SYNCE_INPUT_LABELS = frozenset({'REF1P', 'REF1N'})
+
 
 def _get_ptp_options_path():
     os_type = _get_os_release()
@@ -3982,7 +3987,16 @@ def _is_synce_only_frequency_holdover(primary_nic):
         return pin is not None and pin.pin_type in [PinType.GNSS, PinType.EXT]
 
     def _is_synce(pin):
-        return pin is not None and pin.pin_type == PinType.SYNCE
+        if pin is None:
+            return False
+        if pin.pin_type == PinType.SYNCE:
+            return True
+        # Some boards (e.g. Dell GNR-D, BIOS 1.3.15) describe the SyncE
+        # inputs as 'mux' in the ACPI table instead of 'synce-eth-port'.
+        # 'mux' is not specific to SyncE (E810 RCLK pins are also 'mux'),
+        # so accept it only on the zl3073x SyncE input labels.
+        return (pin.pin_type == PinType.MUX
+                and pin.pin_package_label in ZL3073X_SYNCE_INPUT_LABELS)
 
     have_time_ref = _is_time_ref(pps_pin) or _is_time_ref(eec_pin)
     have_synce_freq = _is_synce(pps_pin) or _is_synce(eec_pin)

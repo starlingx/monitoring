@@ -934,10 +934,11 @@ class TestGetDpllStateSynceOverride(unittest.TestCase):
     def setUp(self):
         _setup_ptp_constants()
 
-    def _pin(self, pin_type):
+    def _pin(self, pin_type, package_label=None):
         p = Mock()
         p.pin_type = pin_type
         p.pin_board_label = 'label'
+        p.pin_package_label = package_label
         return p
 
     @patch('ptp.get_netlink_dpll_status')
@@ -949,6 +950,52 @@ class TestGetDpllStateSynceOverride(unittest.TestCase):
         self.assertEqual(state, ptp.CLOCK_STATE_HOLDOVER)
         # The real SyncE pin is returned unchanged; only state is reinterpreted.
         self.assertIs(pin, synce_pin)
+
+    @patch('ptp.get_netlink_dpll_status')
+    def test_synce_only_mux_pin_reinterpreted_as_holdover(self, mock_nl):
+        """SyncE inputs typed 'mux' (Dell BIOS 1.3.15) -> HOLDOVER."""
+        for label in ('REF1P', 'REF1N'):
+            mux_pin = self._pin(PinType.MUX, label)
+            mock_nl.return_value = (LockStatus.LOCKED_AND_HOLDOVER, mux_pin)
+            state, pin = ptp.get_dpll_state('ens0f0')
+            self.assertEqual(state, ptp.CLOCK_STATE_HOLDOVER, label)
+            self.assertIs(pin, mux_pin)
+
+    @patch('ptp.get_netlink_dpll_status')
+    def test_mux_with_gnss_time_ref_is_not_synce_only(self, mock_nl):
+        """A MUX pin on one device but GNSS on the other is not SyncE-only."""
+        gnss_pin = self._pin(PinType.GNSS, 'REF4P')
+        mux_pin = self._pin(PinType.MUX, 'REF1P')
+        mock_nl.side_effect = [(LockStatus.LOCKED, gnss_pin),
+                               (LockStatus.LOCKED, mux_pin)]
+        self.assertFalse(ptp._is_synce_only_frequency_holdover('ens0f0'))
+
+    @patch('ptp.get_netlink_dpll_status')
+    def test_e810_mux_rclk_pin_is_not_synce_only(self, mock_nl):
+        """E810 RCLK pins are typed 'mux' but are not zl3073x SyncE inputs.
+
+        Locked on an RCLK pin with no GNSS/EXT reference must stay LOCKED, as
+        before mux was accepted for the zl3073x SyncE inputs. Live E810
+        systems report these pins with no package label (None); the
+        pynetlink test fixture reports 'PKG-C827_*' labels.
+        """
+        for label in (None, 'PKG-C827_0-RCLKA', 'PKG-C827_0-RCLKB'):
+            rclk_pin = self._pin(PinType.MUX, label)
+            mock_nl.return_value = (LockStatus.LOCKED_AND_HOLDOVER, rclk_pin)
+            self.assertFalse(
+                ptp._is_synce_only_frequency_holdover('ens0f0'), label)
+            state, pin = ptp.get_dpll_state('ens0f0')
+            self.assertEqual(state, ptp.CLOCK_STATE_LOCKED_HO_ACQ, label)
+            self.assertIs(pin, rclk_pin)
+
+    @patch('ptp.get_netlink_dpll_status')
+    def test_mux_without_synce_label_is_not_synce_only(self, mock_nl):
+        """A mux pin with no/other package label is not a SyncE input."""
+        for label in (None, 'REF0N', 'REF3N'):
+            mux_pin = self._pin(PinType.MUX, label)
+            mock_nl.return_value = (LockStatus.LOCKED, mux_pin)
+            self.assertFalse(
+                ptp._is_synce_only_frequency_holdover('ens0f0'), label)
 
     @patch('ptp.get_netlink_dpll_status')
     def test_gnss_locked_is_not_overridden(self, mock_nl):
