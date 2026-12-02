@@ -8,6 +8,7 @@
 
 import os
 import sys
+import struct
 import subprocess
 import unittest
 import configparser
@@ -152,6 +153,34 @@ class TestSynceController(unittest.TestCase):
             self.assertIn(b'synce1\x00', sent)
             self.assertIn(b'GNSS\x00', sent)
             self.assertIn(b'\x04', sent)
+
+    def _set_ql_with_reply(self, reply):
+        with patch('socket.socket') as mock_sock_cls:
+            mock_sock = mock_sock_cls.return_value.__enter__.return_value
+            mock_sock.recv.return_value = reply
+            with patch.object(synce.collectd, 'warning') as mock_warn:
+                result = self.ctrl._set_ql(0x04)
+        return result, mock_warn
+
+    def test_set_ql_error_reply_logs_warning(self):
+        """An error TLV from synce4l is logged, not silently ignored."""
+        msg = b'External clock source not found'
+        reply = struct.pack('<HH', 3, len(msg)) + msg
+        reply += struct.pack('<HH', 8, 0)
+        result, mock_warn = self._set_ql_with_reply(reply)
+        self.assertTrue(result)
+        mock_warn.assert_called_once()
+        self.assertIn('External clock source not found',
+                      mock_warn.call_args[0][0])
+
+    def test_set_ql_ok_reply_no_warning(self):
+        """A reply without an error TLV logs no warning."""
+        _, mock_warn = self._set_ql_with_reply(struct.pack('<HH', 8, 0))
+        mock_warn.assert_not_called()
+
+    def test_set_ql_empty_reply_no_warning(self):
+        _, mock_warn = self._set_ql_with_reply(b'')
+        mock_warn.assert_not_called()
 
     def test_read_no_change_skips_set(self):
         """If QL hasn't changed, don't re-send."""

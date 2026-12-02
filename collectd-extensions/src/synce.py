@@ -78,6 +78,7 @@ ALARM_REPAIR_NOT_RUNNING = ('Start service with: systemctl start {}. '
 _HDR = struct.Struct('<HH')
 _MSG_DEV_NAME = 1
 _MSG_SRC_NAME = 2
+_MSG_ERR_MSG = 3
 _MSG_SET_QL = 6
 _MSG_END_MARKER = 8
 
@@ -481,13 +482,36 @@ class SynceController:
                        self._enc(_MSG_END_MARKER))
 
                 sock.sendall(msg)
-                sock.recv(4096)
+                reply = sock.recv(4096)
+                err = self._parse_error_reply(reply)
+                if err:
+                    # Only called when the QL changes, so this logs once
+                    # per state change, not once per poll.
+                    collectd.warning(
+                        f"{self._log_prefix} SET_QL {ql:#x} rejected by "
+                        f"synce4l: {err} (device={self.device},"
+                        f"source={self.source})")
                 return True
         except Exception as e:
             collectd.warning(f"{self._log_prefix} SET_QL failed "
                              f"(socket_path={self.socket_path},"
                              f"device={self.device},source={self.source}): {e}")
             return False
+
+    @staticmethod
+    def _parse_error_reply(reply):
+        """Return the error text from a synce4l reply, or None."""
+        index = 0
+        while index + _HDR.size <= len(reply):
+            msg_type, length = _HDR.unpack_from(reply, index)
+            index += _HDR.size
+            if msg_type == _MSG_END_MARKER:
+                break
+            if msg_type == _MSG_ERR_MSG:
+                return reply[index:index + length].decode(
+                    errors='replace').rstrip('\x00')
+            index += length
+        return None
 
     def _raise_source_loss_alarm(self, status):
         """Raise FM alarm for SyncE source loss. Re-raises on severity change."""
